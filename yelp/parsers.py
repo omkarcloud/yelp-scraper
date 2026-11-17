@@ -13,7 +13,7 @@ fields (always null logged-out), static map image URLs (they embed Yelp's
 Google Maps key), duplicate photo sizes (one original + one thumbnail kept).
 """
 import html as html_lib
-import json
+import fastjson
 import re
 
 from yelp.shared import (SITE, absolute, as_list, biz_link, dig, edges, elite_year, highlight_text, iso_date,
@@ -780,7 +780,7 @@ def menu(page_html):
     ld = {}
     if m:
         try:
-            ld = json.loads(m.group(1))
+            ld = fastjson.loads(m.group(1))
         except ValueError:
             ld = {}
     extras = {}

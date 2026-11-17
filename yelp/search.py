@@ -5,7 +5,7 @@ fetch.gated_get) for the ranking, snippets, highlights and badges — its
 organic results carry only business ids, the site hydrates names, ratings,
 addresses from /gql/batch, and so do we (businesses.cards). Yelp serves 10
 results per page and at most 240 per query (24 pages)."""
-import json
+import fastjson
 from urllib.parse import urlencode
 
 from yelp import businesses, fetch, parsers, refs
@@ -63,7 +63,7 @@ def _snippet_path(query, location, category, sort_by, price, features, page):
 
 def search(query, location, category, sort_by, price, features, page):
     path, page_url = _snippet_path(query, location, category, sort_by, price, features, page)
-    raw = json.loads(fetch.gated_get(path, accept="json", referer=page_url))
+    raw = fastjson.loads(fetch.gated_get(path, accept="json", referer=page_url))
     organic, sponsored, ctx = parsers.search_results(raw)
     cards = businesses.cards([o["id"] for o in organic])
     results = []
@@ -110,7 +110,7 @@ def location_autocomplete(query):
 
 def filters(query, location, category):
     path, page_url = _snippet_path(query, location, category, None, None, None, 1)
-    raw = json.loads(fetch.gated_get(path, accept="json", referer=page_url))
+    raw = fastjson.loads(fetch.gated_get(path, accept="json", referer=page_url))
     groups = parsers.filters(raw)
     friendly = {v: k for k, v in FEATURES.items()}
     for g in groups:

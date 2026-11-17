@@ -97,3 +97,10 @@ YELP_DOCIDS_REFRESH_INTERVAL = 600
 YELP_DOCIDS_FILE = os.path.join(tempfile.gettempdir(), "yelp_docids.json")
 YELP_SEED_BUSINESS = "gary-danko-san-francisco"
 YELP_SEED_USER = "CHV3OXUzMbMDZ5A07UGO5A"
+
+
+# ---- added by the sync: defaults for a direct run ----
+YELP_BROWSER_SLOTS = 1
+def burst_slots(share):
+    return share
+

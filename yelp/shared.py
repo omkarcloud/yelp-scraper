@@ -2,52 +2,21 @@
 pagination. Pure functions, no network; every helper tolerates None and junk.
 
 num / to_int / text / iso_date are the same four generic helpers as
-similarweb/shared.py, kept here so the yelp package stands alone (it ships
-as a self-contained open-source module that cannot import another site)."""
+similarweb/shared.py, kept here or taken from scraper_utils (the yelp package
+ships as an open-source module that cannot import another site)."""
 import base64
 import html as html_lib
 import json
 import math
 import re
 from datetime import datetime, timezone
+from scraper_utils.values import as_list, num, to_int_round as to_int
+from scraper_utils.text import clean as text
+from scraper_utils.dates import iso_day as iso_date
 
 SITE = "https://www.yelp.com"
 
 
-def num(value):
-    """int / float / numeric string -> float; bool, junk, NaN -> None."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value else None
-    try:
-        out = float(str(value).strip().replace(",", ""))
-    except ValueError:
-        return None
-    return out if out == out else None
-
-
-def to_int(value):
-    out = num(value)
-    return int(round(out)) if out is not None else None
-
-
-def text(value):
-    """Whitespace-collapsed, HTML-unescaped string; '' -> None."""
-    if value is None:
-        return None
-    out = " ".join(html_lib.unescape(str(value)).replace("\xa0", " ").split())
-    return out or None
-
-
-def iso_date(value):
-    """'2026-08-01T00:00:00+00:00' / '2026-08-01' -> '2026-08-01'."""
-    if not value:
-        return None
-    match = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(value))
-    if not match or match.group(1) == "0001":
-        return None
-    return "-".join(match.groups())
 _PHOTO_RE = re.compile(r"https?://[^/]+\.yelpcdn\.com/(bphoto|photo|buphoto|projectphoto|ephoto|mphoto)/([^/]+)/[^/?#]+")
 
 
@@ -65,10 +34,6 @@ def dig(obj, *path, default=None):
         if obj is None:
             return default
     return obj
-
-
-def as_list(value):
-    return value if isinstance(value, list) else []
 
 
 def edges(connection):

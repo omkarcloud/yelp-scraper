@@ -1,7 +1,7 @@
 """/yelp/businesses/* endpoints. Everything is /gql/batch (open, plain curl)
 except the menu page and related businesses (DataDome-gated pages through
 fetch.gated_get) and not-recommended reviews (open server-rendered HTML)."""
-import json
+import fastjson
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -319,7 +319,7 @@ def related(business):
     biz = resolve_business(business)
     # A referer of the business page itself hard-blocks (t=bv) this JSON;
     # the site root passes (verified 2026-09-26).
-    raw = json.loads(fetch.gated_get(f"/biz/{biz['encid']}/props", accept="json"))
+    raw = fastjson.loads(fetch.gated_get(f"/biz/{biz['encid']}/props", accept="json"))
     items, collections = parsers.related(raw)
     return {"business": _business_ref(biz), "related_businesses": items, "collections": collections or None}
 

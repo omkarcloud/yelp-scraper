@@ -32,11 +32,12 @@ headful patchright as the last resort. Validated 2026-09-26.
 
 Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   YelpUpstreamError  transport failure / 5xx / unexpected body — retryable
-  YelpBlocked        DataDome challenge on every exit              — retryable
+  YelpBlocked        DataDome challenge on every exit — retryable
   YelpBadRequest     upstream rejected the params (400)            — never retried
   YelpNotFound       business / user / page does not exist         — never retried
 """
 import json
+import fastjson
 import os
 import re
 import sys
@@ -48,9 +49,12 @@ from urllib.parse import quote, urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import browser_client
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 from yelp import docids
+from scraper_utils import debug, sessions
 
 SITE = "https://www.yelp.com"
 GQL_URL = SITE + "/gql/batch"
@@ -84,14 +88,7 @@ class YelpNotFound(NotFound):
 
 def dump_debug(name, text):
     """Write a raw response to $YELP_DEBUG_DIR/<name>.txt."""
-    dbg = os.environ.get("YELP_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text if isinstance(text, str) else json.dumps(text))
-        except OSError:
-            pass
+    debug.dump("YELP_DEBUG_DIR", name, text, render=json.dumps)
 
 
 # ---- curl sessions (one per thread per egress; a curl handle is never shared) -----
@@ -124,11 +121,7 @@ def _session(key, proxy):
 def _drop_session(key):
     store = getattr(_local, "sessions", None) or {}
     sess = store.pop(key, None)
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.close_quietly(sess)
 
 
 def _http11():
@@ -242,7 +235,7 @@ def _open_request(method, url, **kwargs):
 
 # ---- GraphQL ---------------------------------------------------------------------------
 
-_GQL_HEADERS = {"accept": "*/*", "accept-language": "en-US,en;q=0.9", "content-type": "application/json",
+_GQL_HEADERS = {"accept": "*/*", "accept-language": egress.site_accept_language("yelp"), "content-type": "application/json",
                 "origin": SITE, "referer": SITE + "/"}
 # One shared pool for the parallel batches of a call: its threads keep their
 # curl sessions / sticky exits between calls (a per-call pool would open a
@@ -399,7 +392,7 @@ def _page_headers(accept, referer):
         "user-agent": config.YELP_USER_AGENT,
         "accept": ("application/json" if accept == "json"
                    else "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
-        "accept-language": "en-US,en;q=0.9",
+        "accept-language": egress.site_accept_language("yelp"),
         "sec-ch-ua": config.YELP_SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
@@ -419,7 +412,7 @@ def _captcha_url(text, page_url):
     if not m:
         return None
     try:
-        dd = json.loads(m.group(1).replace("'", '"'))
+        dd = fastjson.loads(m.group(1).replace("'", '"'))
     except ValueError:
         return None
     kind = "interstitial" if dd.get("rt") == "i" else "captcha"
@@ -455,7 +448,7 @@ def _gated_once(ident, path, accept, referer):
     if resp.status_code == 200 and not _looks_blocked(text):
         if accept == "json":
             try:
-                json.loads(text)
+                fastjson.loads(text)
             except ValueError:
                 raise YelpUpstreamError(f"truncated / non-JSON body for {path} ({len(text)} B)")
         return text, str(resp.url)
@@ -551,11 +544,6 @@ def _handle_challenge(ident, ch, path):
         return True
 
 
-def warm_identity():
-    """Startup hook: mint the shared DataDome cookie before the first search."""
-    gated_get("/search/snippet?find_desc=restaurants&find_loc=San+Francisco%2C+CA", accept="json")
-
-
 def gated_get(path, accept="json", referer=None):
     """GET a DataDome-gated path (starting with /) and return its text."""
     last = None
@@ -619,75 +607,37 @@ def open_get(path, accept="html"):
 
 # ---- headful patchright fallback -------------------------------------------------------
 
-_browser = None
-_browser_lock = threading.Lock()
-_browser_last_use = 0.0
-_janitor_started = False
 
-
-def _browser_janitor():
-    global _browser
-    while True:
-        time.sleep(30)
-        with _browser_lock:
-            if _browser is not None and time.monotonic() - _browser_last_use > config.YELP_BROWSER_IDLE_SECONDS:
-                try:
-                    _browser.close()
-                except Exception:
-                    pass
-                _browser = None
-
-
-def _landing_url(path):
-    """The page a real visitor would be on when the site fetches `path`."""
-    if path.startswith("/search/snippet"):
-        return SITE + "/search" + path[len("/search/snippet"):]
-    m = re.match(r"/biz/([^/?#]+)/props", path)
-    if m:
-        return f"{SITE}/biz/{m.group(1)}"
-    return SITE + path
+# Sticky exits for the box browser: one proxy URL = one kept Chrome on the
+# box (it keys browsers by proxy), parked on robots.txt between calls with
+# the datadome cookie its landing page earned. From 2026-10-23 (2a3c9a6,
+# YELP_BROWSER_PROXY_COUNTRY None -> "us") until 2026-11-04 every call
+# minted a fresh exit here, so every call launched a fresh Chrome that
+# nobody reused -- the same bug browser_client.ExitPool fixed for 13 other
+# sites that day, missed here. burst=True: the pod offers
+# YELP_BROWSER_SLOTS x BROWSER_BURST_FACTOR candidates; the box opens the
+# ones above the share only with headroom.
+_BROWSER_EXITS = browser_client.ExitPool("yelp", config.yelp_browser_proxy,
+                                         size=lambda: config.YELP_BROWSER_SLOTS, burst=True)
 
 
 def browser_get(path, accept="json"):
-    """In-page fetch from a headful patchright Chrome (fallback only)."""
-    global _browser, _browser_last_use, _janitor_started
-    from chrome_manager import create_scope
-    from patchright_driver import PatchrightDriver
-
-    with _browser_lock:
-        if not _janitor_started:
-            threading.Thread(target=_browser_janitor, daemon=True, name="yelp-browser-janitor").start()
-            _janitor_started = True
-        try:
-            if _browser is None:
-                print("yelp: starting the fallback patchright browser")
-                with create_scope():
-                    _browser = PatchrightDriver(proxy_url=config.yelp_browser_proxy())
-            landing = _landing_url(path)
-            page = _browser.nav(landing, referer="https://www.google.com/", mode="blocked",
-                                challenge_markers=DD_MARKERS)
-            html = page.get("html") or ""
-            if _looks_blocked(html):
-                raise YelpBlocked(f"DataDome challenged the fallback browser on {path} "
-                                  "(set CAPSOLVER_API_KEY to solve it)")
-            if accept == "html" and landing == SITE + path:
-                return html
-            resp = _browser.get(SITE + path, headers={"accept": "application/json" if accept == "json" else "text/html"})
-            if resp.status_code == 404:
-                raise YelpNotFound(f"no Yelp page at {path}")
-            if not resp.ok or _looks_blocked(resp.text):
-                raise YelpBlocked(f"DataDome challenged the fallback browser on {path}"
-                                  + (" (search pages past the first need CAPSOLVER_API_KEY)" if "start=" in path else ""))
-            return resp.text
-        except (YelpBlocked, YelpNotFound):
-            raise
-        except Exception as e:
-            try:
-                if _browser is not None:
-                    _browser.close()
-            except Exception:
-                pass
-            _browser = None
-            raise YelpUpstreamError(f"fallback browser failed: {type(e).__name__}: {e}")
-        finally:
-            _browser_last_use = time.monotonic()
+    """In-page fetch from a headed Chrome on the browser box (fallback only;
+    recipes/yelp.py loads the landing page a visitor would be on, then GETs
+    `path` in-page; it cannot solve DataDome). Sticky US residential exits
+    (_BROWSER_EXITS; YELP_BROWSER_PROXY_COUNTRY); a refused exit is rotated.
+    Chrome left GKE 2026-10-22."""
+    try:
+        _proxy, res = _BROWSER_EXITS.fetch_any(
+            "yelp", url=SITE + path,
+            headers={"accept": "text/html" if accept == "html" else "application/json"})
+    except browser_client.BoxRefused as e:
+        if e.candidate is not None:
+            _BROWSER_EXITS.rotate(e.proxy)          # that browser is closed; next call gets a fresh exit
+        raise YelpBlocked(f"DataDome challenged the fallback browser on {path}: {e}"
+                          + (" (search pages past the first need CAPSOLVER_API_KEY)" if "start=" in path else "")) from e
+    except browser_client.BoxUnavailable as e:
+        raise YelpUpstreamError(f"fallback browser box unavailable: {e}") from e
+    if int(res.get("status") or 0) == 404:
+        raise YelpNotFound(f"no Yelp page at {path}")
+    return res.get("body") or ""
